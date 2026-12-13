@@ -1,0 +1,108 @@
+# Seal: Rails runs its test suite on Buildkite, not GitHub Actions. This
+# workflow runs the Action View suite on the fork (rake test on every Ruby,
+# test:isolated and the rails-ujs test:ujs as upstream's Buildkite does) and
+# builds the actionview gem the way tools/releaser does (gem build actionview.gemspec).
+name: seal-build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      test-files:
+        description: "Space-separated test files relative to actionview/ (empty runs the full suite)"
+        required: false
+        default: ""
+
+jobs:
+  actionview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Rubies actionview 7.1 supports (>= 2.7). 2.7/3.0 images only ship on bullseye.
+        ruby: ["2.7", "3.0", "3.1", "3.2", "3.3", "3.4"]
+        include:
+          - { ruby: "2.7", distro: bullseye }
+          - { ruby: "3.0", distro: bullseye }
+          # testopts: a test that fails on unpatched v7.1.5.1 too, skipped on that leg only:
+          # Ruby 3.4's Prism parser reports the ERB syntax error on another line.
+          - { ruby: "3.4", testopts: "--exclude=/test_render_template_with_syntax_error/" }
+    container: ruby:${{ matrix.ruby }}-${{ matrix.distro || 'bookworm' }}
+    env:
+      BUNDLE_WITHOUT: "db:job:cable:storage:doc:rubocop:mdl:lint"
+      BUNDLE_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+
+      # bullseye-security has dropped the package files its index still lists (404).
+      - name: Install system dependencies
+        run: |
+          if [ -f /etc/apt/sources.list ]; then sed -i '/bullseye-security/d' /etc/apt/sources.list; fi
+          apt-get update
+          apt-get install -y --no-install-recommends libsqlite3-dev libyaml-dev
+
+      # On 2.7-3.0 Bundler re-resolves the repo Gemfile.lock's dev gems that need a newer Ruby.
+      - name: Bundle install
+        run: |
+          gem install bundler -v 2.3.22
+          bundle _2.3.22_ install
+
+      - name: Test Action View
+        working-directory: actionview
+        env:
+          TEST_FILES: ${{ inputs.test-files }}
+          TESTOPTS: ${{ matrix.testopts }}
+        run: |
+          if [ -n "$TEST_FILES" ]; then
+            bundle _2.3.22_ exec ruby -w -Itest -e 'ARGV.each { |f| require File.expand_path(f) }' $TEST_FILES
+          else
+            bundle _2.3.22_ exec rake test
+          fi
+
+      - name: Test Action View (isolated)
+        if: ${{ inputs.test-files == '' && matrix.ruby == '3.3' }}
+        working-directory: actionview
+        run: bundle _2.3.22_ exec rake test:isolated
+
+      - name: Build gem
+        if: ${{ matrix.ruby == '3.3' }}
+        working-directory: actionview
+        run: gem build actionview.gemspec
+
+      - name: Upload gem
+        if: ${{ matrix.ruby == '3.3' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: actionview-gem
+          path: actionview/actionview-*.gem
+          if-no-files-found: error
+
+  # rails-ujs: eslint, then the QUnit suite in headless Chrome (karma) against
+  # the test/ujs puma server. Runs on the VM, whose Chrome runs as a non-root user.
+  ujs:
+    if: ${{ inputs.test-files == '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      BUNDLE_WITHOUT: "db:job:storage:doc:rubocop:mdl:lint"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+      - name: Install dependencies
+        run: |
+          gem install bundler -v 2.3.22
+          bundle _2.3.22_ install
+          yarn install --frozen-lockfile
+      - name: Test rails-ujs
+        working-directory: actionview
+        # karma.conf.js switches to Sauce Labs when CI is set; unset it for local ChromeHeadless.
+        env:
+          CI: ""
+        run: bundle _2.3.22_ exec rake test:ujs
